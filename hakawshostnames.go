@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -19,6 +21,9 @@ type AWSIPs struct {
 }
 
 func main() {
+	regionFlag := flag.String("region", "", "Comma-separated AWS regions to include (default: all regions)")
+	flag.Parse()
+
 	var response AWSIPs
 
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -34,9 +39,51 @@ func main() {
 		os.Exit(1)
 	}
 
-	w := bufio.NewWriter(os.Stdout)
-	for _, prefixInterface := range response.Prefixes {
+	if err := writeHostnames(os.Stdout, response.Prefixes, parseRegions(*regionFlag)); err != nil {
+		log.Println("Error writing hostnames:", err)
+		os.Exit(1)
+	}
+}
+
+// parseRegions splits a comma-separated region list. An empty value means all regions.
+func parseRegions(value string) map[string]struct{} {
+	regions := make(map[string]struct{})
+	for _, part := range strings.Split(value, ",") {
+		region := strings.TrimSpace(part)
+		if region == "" {
+			continue
+		}
+		regions[region] = struct{}{}
+	}
+	return regions
+}
+
+func regionAllowed(region string, filter map[string]struct{}) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	_, ok := filter[region]
+	return ok
+}
+
+// hostnameForIP returns the EC2 public DNS name for an IPv4 address in a region.
+// us-east-1 uses compute-1.amazonaws.com; other regions use <region>.compute.amazonaws.com.
+func hostnameForIP(ip, region string) string {
+	ipString := strings.ReplaceAll(ip, ".", "-")
+	if region == "us-east-1" {
+		return fmt.Sprintf("ec2-%s.compute-1.amazonaws.com", ipString)
+	}
+	return fmt.Sprintf("ec2-%s.%s.compute.amazonaws.com", ipString, region)
+}
+
+func writeHostnames(out io.Writer, prefixes []interface{}, regions map[string]struct{}) error {
+	w := bufio.NewWriter(out)
+	for _, prefixInterface := range prefixes {
 		prefix := prefixInterface.(map[string]interface{})
+		region := prefix["region"].(string)
+		if !regionAllowed(region, regions) {
+			continue
+		}
 
 		// if !ok {
 		// 	fmt.Println("not ok")
@@ -47,11 +94,14 @@ func main() {
 			log.Println("Error expanding CIDR:", err)
 		}
 		for _, ip := range ips {
-			ipString := strings.ReplaceAll(ip, ".", "-")
 			//example: ec2-35-180-0-1.eu-west-3.compute.amazonaws.com
-			fmt.Fprintf(w, "ec2-%s.%s.compute.amazonaws.com\n", ipString, prefix["region"].(string))
+			if _, err := fmt.Fprintln(w, hostnameForIP(ip, region)); err != nil {
+				_ = w.Flush()
+				return err
+			}
 		}
 	}
+	return w.Flush()
 }
 
 // Expands CIDR notation to a slice of IP address strings
